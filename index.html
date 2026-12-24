@@ -34,15 +34,12 @@ meter{width:100%}small{color:var(--sub)}
 <h1><span>英語テストサポート</span></h1>
 
 <details class="box" id="settings">
-<summary>設定と使用枠</summary>
+<summary>APIキーと使用上限</summary>
 <div class="row"><input id="key" class="grow" type="password" placeholder="Gemini APIキー" autocomplete="off"><button id="saveKey">キーを保存</button><button id="delKey" class="sub">削除</button></div>
-<div class="row"><label>モデル <input id="model" list="models"></label><datalist id="models"><option value="gemini-3.5-flash-lite"><option value="gemini-3.8-flash"></datalist>
-<label>年齢 <input id="age" type="number" min="18" style="width:5em"></label></div>
-<div class="row"><label>1日の回数上限 <input id="maxReq" type="number" min="1" style="width:6em"></label><label>1日のトークン上限 <input id="maxTok" type="number" min="1000" style="width:8em"></label></div>
 <div id="usage"></div>
-<button id="resetUse" class="sub">使用量の記録をリセット</button><br>
-<small>このアプリ内の記録です。上限は自分で決める目安で、実際の割り当てはGoogle AI Studioで確認してください。キーはこのブラウザに保存されるため、共有PCでは使用後に削除してください。</small>
 </details>
+<nav id="tabs" class="row" aria-label="ユニット"></nav>
+<div class="row"><button id="addUnit" class="sub">＋ ユニット追加</button><button id="renameUnit" class="sub">名前を変更</button><button id="delUnit" class="sub">このユニットを削除</button></div>
 
 <section>
 <h2>本文を読み込む</h2>
@@ -67,13 +64,61 @@ meter{width:100%}small{color:var(--sub)}
 <script>
 const $=id=>document.getElementById(id);
 const store={get(k,d){try{return JSON.parse(localStorage.getItem('ets_'+k))??d}catch{return d}},set(k,v){try{localStorage.setItem('ets_'+k,JSON.stringify(v))}catch{}}};
-const cfg=store.get('cfg',{key:'',model:'gemini-3.5-flash-lite',age:19,maxReq:100,maxTok:200000});
-let data=store.get('data',{paras:[],memo:[]});
-let busy=false;
-const save=()=>store.set('data',data);
+const SYNC_URL='https://english-test-support-default-rtdb.asia-southeast1.firebasedatabase.app';
+const cfg={key:store.get('cfg',{}).key||'',model:'gemini-3.5-flash-lite',age:19,maxReq:100,maxTok:200000};
+let scope='none',units=[],data,busy=false,timer;
+const newUnit=name=>({id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),name,paras:[],memo:[],at:0});
+const live=()=>units.filter(u=>!u.del);
+function select(id){
+  if(!live().length)units.push(newUnit('Unit 1'));
+  data=live().find(u=>u.id===id)||live()[0];
+  store.set('cur',data.id);
+}
+const keep=()=>store.set('units_'+scope,units);
+function save(){data.at=Date.now();keep();clearTimeout(timer);timer=setTimeout(sync,800)}
+function merge(remote){
+  if(!Array.isArray(remote))return;
+  for(const r of remote){
+    if(!r||!r.id)continue;
+    r.paras??=[];r.memo??=[];
+    const i=units.findIndex(u=>u.id===r.id);
+    if(i<0)units.push(r);else if((r.at||0)>(units[i].at||0))units[i]=r;
+  }
+  if(units.some(u=>u.at&&!u.del))units=units.filter(u=>u.at||u.id===data?.id&&u.paras.length);
+}
+async function sync(){
+  if(!SYNC_URL||scope==='none')return;
+  if(busy){clearTimeout(timer);timer=setTimeout(sync,1500);return}
+  const mine=scope,url=`${SYNC_URL.replace(/\/$/,'')}/sync/${mine}.json`;
+  try{
+    const res=await fetch(url,{cache:'no-store'});if(!res.ok)throw 0;
+    const raw=await res.json();
+    const remote=typeof raw==='string'?JSON.parse(raw||'[]'):(Array.isArray(raw)?raw:[]);
+    if(busy||mine!==scope)return;
+    const before=JSON.stringify(units),shown=JSON.stringify(data);
+    merge(remote);select(data.id);keep();
+    if(JSON.stringify(units)!==before){drawTabs();if(JSON.stringify(data)!==shown)refresh()}
+    const outObj=units.filter(u=>u.at);
+    const out=JSON.stringify(outObj);
+    if(out!==JSON.stringify(remote)){
+      const put=await fetch(url,{method:'PUT',headers:{'Content-Type':'application/json'},body:out});
+      if(!put.ok)throw 0;
+    }
+  }catch{$('status').textContent='共有の同期に失敗しました。内容はこの端末に保存されています。'}
+}
+async function openScope(){
+  const next=cfg.key?[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(cfg.key)))].map(b=>b.toString(16).padStart(2,'0')).join(''):'none';
+  let list=store.get('units_'+next,[]);
+  if(scope==='none'&&next!=='none'){
+    const loose=store.get('units_none',[]).filter(u=>u.at);
+    if(loose.length){list=list.concat(loose);store.set('units_none',[])}
+  }
+  const old=store.get('data',null);
+  if(old?.paras?.length){list.push({...newUnit('Unit 1'),...old,at:Date.now()});store.set('data',null)}
+  scope=next;units=list;select(store.get('cur',''));keep();drawTabs();refresh();await sync();
+}
 const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e};
 
-// 使用量（日付はGoogleの日次枠に合わせて米国太平洋時間）
 const today=()=>new Date().toLocaleDateString('en-CA',{timeZone:'America/Los_Angeles'});
 function use(){let u=store.get('use',null);if(!u||u.day!==today())u={day:today(),req:0,inp:0,out:0};return u}
 function showUse(){
@@ -88,7 +133,7 @@ function showUse(){
 async function gemini(parts){
   if(!cfg.key){$('settings').open=true;throw Error('先にAPIキーを保存してください。')}
   let u=use();
-  if(u.req>=cfg.maxReq||u.inp+u.out>=cfg.maxTok)throw Error('設定した1日の上限に達しました。「設定と使用枠」で確認してください。');
+  if(u.req>=cfg.maxReq||u.inp+u.out>=cfg.maxTok)throw Error('設定した1日の上限に達しました。「APIキーと使用上限」で確認してください。');
   u.req++;store.set('use',u);showUse();
   const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent`,{
     method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':cfg.key},
@@ -122,7 +167,34 @@ async function run(msg,fn){
   document.querySelectorAll('button').forEach(b=>b.disabled=false);
 }
 
-// 本文の分割
+function drawTabs(){
+  const nav=$('tabs');nav.textContent='';
+  live().forEach(u=>{
+    const b=el('button',u.name,u===data?'':'sub');
+    b.setAttribute('aria-current',u===data);
+    b.onclick=()=>{select(u.id);drawTabs();refresh()};
+    nav.append(b);
+  });
+}
+function refresh(){
+  $('text').value='';$('img').value='';$('q').value='';$('answer').textContent='';$('memo').hidden=true;
+  render();
+  if(!data.paras.length)$('paras').append(el('small','本文を読み込むと、ここで1文ずつ訳せます。'));
+  $('ready').textContent=data.paras.length?'準備完了':'';
+}
+$('addUnit').onclick=()=>{
+  const name=prompt('ユニット名',`Unit ${live().length+1}`)?.trim();if(!name)return;
+  const u=newUnit(name);units.push(u);select(u.id);save();drawTabs();refresh();
+};
+$('renameUnit').onclick=()=>{
+  const name=prompt('新しいユニット名',data.name)?.trim();if(!name)return;
+  data.name=name;save();drawTabs();
+};
+$('delUnit').onclick=()=>{
+  if(!confirm(`「${data.name}」を削除しますか？本文・メモ・訳も消えます。`))return;
+  Object.assign(data,{del:true,paras:[],memo:[]});save();select();keep();drawTabs();refresh();
+};
+
 function splitText(t){
   const seg=new Intl.Segmenter('en',{granularity:'sentence'});
   return t.replace(/\r/g,'').trim().split(/\n\s*\n|(?<=[.!?]["”']?)[ \t]*\n/).map(p=>{
@@ -142,6 +214,7 @@ const fullText=()=>data.paras.map(p=>p.s.join(' ')).join('\n\n');
 $('load').onclick=()=>run('本文を読み込んでいます…',async()=>{
   const files=[...$('img').files];let text=$('text').value.trim();
   if(!files.length&&!text)throw Error('本文を貼り付けるか、画像を選んでください。');
+  if(data.paras.length&&!confirm(`「${data.name}」の本文・メモ・訳を上書きします。別のユニットにするなら「キャンセル」して「ユニット追加」を押してください。`))return;
   $('ready').textContent='';
   if(files.length){
     const r=await gemini([{text:'画像の英語本文を順番どおり正確に書き起こしてください。改行による折り返しは結合し、段落は空行で区切ります。形式: {"text":"..."}'},...await Promise.all(files.map(fileData))]);
@@ -149,11 +222,10 @@ $('load').onclick=()=>run('本文を読み込んでいます…',async()=>{
   }
   const paras=splitText(text).map(s=>({s,ja:[],sum:''}));
   if(!paras.length)throw Error('英語の本文が見つかりませんでした。');
-  data={paras,memo:[]};save();$('img').value='';$('answer').textContent='';$('memo').hidden=true;
+  data.paras=paras;data.memo=[];save();$('img').value='';$('answer').textContent='';$('memo').hidden=true;
   render();$('ready').textContent='準備完了';
 });
 
-// 単語の質問とメモ
 const line=m=>{const li=el('div');li.append(el('b',`${m.en}（${m.kana}）`),`：${m.ja}（${m.pos}）`);return li};
 function showMemo(){
   const ul=$('memo');ul.textContent='';ul.hidden=false;
@@ -181,7 +253,6 @@ $('copy').onclick=async()=>{
 };
 $('passage').onmouseup=$('passage').ontouchend=()=>{const s=String(getSelection()).trim();if(s&&s.length<80)$('q').value=s};
 
-// 1文ずつ訳し、最後の文で段落まとめ
 function render(){
   $('passage').textContent='';
   const box=$('paras');box.textContent='';
@@ -213,20 +284,17 @@ const translate=i=>run('訳しています…',async()=>{
   p.ja.push(r.ja);if(last)p.sum=r.sum;save();render();
 });
 
-// 設定
-for(const id of ['key','model','age','maxReq','maxTok']){
-  $(id).value=cfg[id];
-  if(id!=='key')$(id).onchange=()=>{
-    let v=$(id).value.trim();
-    if(id!=='model')v=Math.max(id==='age'?18:1,parseInt(v)||(id==='age'?19:1));
-    cfg[id]=v||'gemini-3.5-flash-lite';$(id).value=cfg[id];store.set('cfg',cfg);showUse();
-  };
-}
-$('saveKey').onclick=()=>{cfg.key=$('key').value.trim();store.set('cfg',cfg);$('status').textContent=cfg.key?'APIキーを保存しました。':'APIキーが空です。'};
-$('delKey').onclick=()=>{cfg.key='';$('key').value='';store.set('cfg',cfg);$('status').textContent='APIキーを削除しました。'};
-$('resetUse').onclick=()=>{store.set('use',null);showUse()};
+$('key').value=cfg.key;
+const setKey=async k=>{
+  cfg.key=k;$('key').value=k;store.set('cfg',{key:k});
+  $('status').textContent=k?'APIキーを保存しました。':'APIキーを削除しました。';
+  await openScope();
+};
+$('saveKey').onclick=()=>setKey($('key').value.trim());
+$('delKey').onclick=()=>setKey('');
+window.addEventListener('focus',sync);
 if(!cfg.key)$('settings').open=true;
-showUse();if(data.paras.length){render();$('ready').textContent='準備完了'}
+showUse();openScope();
 </script>
 </body>
 </html>
